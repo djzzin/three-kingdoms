@@ -1,0 +1,71 @@
+name: Game Browser Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['index.html', 'assets-*.js', '.github/workflows/game-test.yml']
+permissions:
+  contents: read
+jobs:
+  browser-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium
+      - name: Run game and capture screenshots
+        run: |
+          mkdir -p test-results
+          python -m http.server 8000 --bind 127.0.0.1 > /tmp/game-server.log 2>&1 &
+          sleep 2
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright, TimeoutError
+          from pathlib import Path
+          errors, report = [], []
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(viewport={'width': 1280, 'height': 720})
+              page.on('pageerror', lambda e: errors.append(str(e)))
+              try:
+                  page.goto('http://127.0.0.1:8000/index.html', timeout=90000)
+                  page.wait_for_function('typeof ready !== "undefined" && ready && campaignArtReady', timeout=90000)
+                  page.screenshot(path='test-results/01-lobby.png')
+                  report.append('Lobby loaded')
+                  page.locator('#campaign').click()
+                  page.locator('#campEnter').wait_for()
+                  page.screenshot(path='test-results/02-stage.png')
+                  page.locator('#campEnter').click()
+                  page.locator('#battle').wait_for()
+                  page.wait_for_function('simClock > 1000', timeout=30000)
+                  page.screenshot(path='test-results/03-battle.png')
+                  report.append('Battle running')
+                  try:
+                      page.wait_for_function('cast && cast.side === "ally"', timeout=45000)
+                      page.screenshot(path='test-results/04-ultimate.png')
+                      report.append('Ally ultimate observed')
+                  except TimeoutError:
+                      report.append('Ultimate not observed in this run')
+                  if errors:
+                      raise RuntimeError('JavaScript errors detected')
+              except Exception as e:
+                  report.append('FAILED: ' + str(e))
+                  try:
+                      page.screenshot(path='test-results/99-failure.png')
+                  except Exception:
+                      pass
+                  raise
+              finally:
+                  Path('test-results/report.txt').write_text('\n'.join(report + errors), encoding='utf-8')
+                  browser.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-test-results
+          path: test-results/
+          retention-days: 7
