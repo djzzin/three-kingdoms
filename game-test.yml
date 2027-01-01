@@ -1,0 +1,291 @@
+name: Game Browser Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['index.html', 'assets-*.js', '.github/workflows/game-test.yml']
+permissions:
+  contents: read
+jobs:
+  browser-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Chromium
+        run: |
+          pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium
+      - name: Run extended game browser tests
+        run: |
+          mkdir -p test-results
+          python -m http.server 8000 --bind 127.0.0.1 > /tmp/game-server.log 2>&1 &
+          sleep 2
+          python - <<'PY'
+          from pathlib import Path
+          import json, os, time, traceback
+          from playwright.sync_api import sync_playwright
+
+          OUT = Path('test-results')
+          OUT.mkdir(exist_ok=True)
+          results = []
+          URL = 'http://127.0.0.1:8000/index.html'
+
+          def check(condition, message):
+              if not condition:
+                  raise AssertionError(message)
+
+          def shot(page, name):
+              page.screenshot(path=str(OUT / (name + '.png')), timeout=20000)
+
+          def menu(page, name):
+              page.locator('#lobby').get_by_role('button', name=name, exact=True).click()
+              page.locator('#panel').wait_for(state='visible')
+
+          def click(page, selector):
+              page.locator(selector).click(timeout=12000)
+
+          def close_panel(page):
+              click(page, '#closePanel')
+              page.locator('#panel').wait_for(state='hidden')
+
+          def open_campaign(page, prefix):
+              click(page, '#campaign')
+              page.locator('#campEnter').wait_for(state='visible')
+              page.wait_for_function('!document.getElementById("campEnter").disabled')
+              page.wait_for_timeout(700)
+              shot(page, prefix + '-stage')
+              click(page, '#campEnter')
+              page.locator('#battle').wait_for(state='visible')
+              page.wait_for_function('simClock > 1000', timeout=30000)
+              check(page.evaluate('heroes.length===5 && foes.length===5'), 'Expected five units on each side')
+
+          def fast(page):
+              for _ in range(3):
+                  if page.evaluate('speed') == 3:
+                      return
+                  click(page, '#speed')
+              check(page.evaluate('speed') == 3, 'Speed did not switch to 3x')
+
+          def campaign(page):
+              shot(page, '01-lobby')
+              open_campaign(page, '02-campaign')
+              shot(page, '03-battle')
+              # Normal gameplay: no changes to HP, damage or cooldowns.
+              fast(page)
+              seen_waves, seen_casts = {1}, set()
+              deadline = time.monotonic() + 240
+              while time.monotonic() < deadline:
+                  state = page.evaluate('''() => ({phase, wave:tk420BattleSummary().wave,
+                    left:tk420BattleSummary().remainingMs, cast:cast && {side:cast.side,boss:!!cast.unit.boss},
+                    living:heroes.filter(h=>h.hp>0).length, result:!document.getElementById('campaignResult').hidden})''')
+                  if state['wave'] not in seen_waves:
+                      seen_waves.add(state['wave'])
+                      shot(page, f'04-wave-{state["wave"]}')
+                  c = state['cast']
+                  if c:
+                      label = 'ally' if c['side']=='ally' else 'boss' if c['boss'] else 'enemy'
+                      if label not in seen_casts:
+                          seen_casts.add(label)
+                          shot(page, '05-ultimate-' + label)
+                  if state['result']:
+                      shot(page, '06-campaign-' + state['phase'])
+                      check(state['phase'] in ('win','lose'), 'Invalid result phase')
+                      if state['phase']=='win':
+                          check(state['wave']==3 and page.evaluate('progress.clearedThrough>=1'), 'Win did not clear all waves or unlock progress')
+                      return {'outcome':state['phase'],'waves':sorted(seen_waves),'casts':sorted(seen_casts),'remaining_ms':state['left'], 'coverage_notes': [x for x,b in [('Wave 3 not reached',3 in seen_waves),('Ally ultimate not captured','ally' in seen_casts),('Boss ultimate not captured','boss' in seen_casts)] if not b]}
+                  page.wait_for_timeout(150)
+              raise AssertionError('Campaign did not show result within 240 seconds')
+
+          def manual(page):
+              open_campaign(page, '07-manual')
+              click(page, '#auto')
+              check(page.evaluate('!auto'), 'Manual mode not enabled')
+              # Controlled fixture: ready one living hero immediately, only in this test browser.
+              page.evaluate('''() => { const h=heroes.find(h=>h.hp>0);h.ultRemaining419=0;updateSkillButtons(); }''')
+              i=page.evaluate('heroes.findIndex(h=>h.hp>0)')
+              click(page, '#s'+str(i))
+              page.wait_for_function('cast && cast.side === "ally"', timeout=30000)
+              shot(page, '08-manual-ultimate')
+              # Existing in-game defeat test, isolated from the ordinary campaign case.
+              page.wait_for_function('!cast', timeout=20000)
+              click(page, '#battleMenuToggle33')
+              click(page, '#lose')
+              page.locator('#campaignResult').wait_for(state='visible', timeout=120000)
+              check(page.evaluate('phase === "lose"'), 'Defeat test did not produce defeat')
+              shot(page, '09-defeat')
+              return {'fixture':'One ready cooldown; existing defeat-test button'}
+
+          def summon_growth(page):
+              menu(page, '소환')
+              before=page.evaluate('({g:lobbyState.gems,c:Object.values(lobbyState.owned).reduce((a,b)=>a+b,0)})')
+              click(page, '#ten')
+              page.wait_for_function('Object.values(lobbyState.owned).reduce((a,b)=>a+b,0) === '+str(before['c']+10))
+              page.locator('#ten').wait_for(state='visible', timeout=15000)
+              check(page.evaluate('lobbyState.gems')==before['g']-2700, 'Summon cost incorrect')
+              shot(page, '10-summon')
+              close_panel(page)
+              menu(page, '장수')
+              click(page, '[data-hero="0"]')
+              old=page.evaluate('({level:growth(0).level,gold:progress.gold,xp:lobbyState.xp,plan:levelPlan431(growth(0).level,10,progress.gold,lobbyState.xp)})')
+              click(page, '#lv10')
+              check(page.evaluate('growth(0).level')==old['level']+old['plan']['count'], 'Level increase incorrect')
+              check(page.evaluate('progress.gold')==old['gold']-old['plan']['gold'], 'Level gold cost incorrect')
+              check(page.evaluate('lobbyState.xp')==old['xp']-old['plan']['xp'], 'Level XP cost incorrect')
+              shot(page, '11-growth')
+              click(page, '#refund')
+              check(page.evaluate('growth(0).level===1') and page.evaluate('progress.gold')==old['gold'] and page.evaluate('lobbyState.xp')==old['xp'], 'Level refund incorrect')
+              # Seed duplicates so random summon outcomes do not decide the fusion test.
+              page.evaluate('lobbyState.owned[0]=10;ls();detail(0)')
+              while page.evaluate('growth(0).stars')<6:
+                  previous=page.evaluate('({stars:growth(0).stars,c:lobbyState.owned[0]})')
+                  click(page, '#merge')
+                  check(page.evaluate('growth(0).stars')==previous['stars']+1 and page.evaluate('lobbyState.owned[0]')==previous['c']-1,'Fusion incorrect')
+              page.evaluate('lobbyState.owned[0]=1;ls();detail(0)')
+              stones=page.evaluate('lobbyState.stones')
+              click(page, '#trans')
+              check(page.evaluate('growth(0).trans===1') and page.evaluate('lobbyState.stones')==stones-1,'Transcendence incorrect')
+              shot(page, '12-transcendence')
+              return {'summoned':10,'level_added':old['plan']['count'],'fixture':'Duplicate heroes seeded for fusion; stone used for transcendence'}
+
+          def equipment(page):
+              menu(page, '장비')
+              click(page, '[data-armhero="0"]')
+              click(page, '[data-gslot="0"]')
+              item=page.evaluate('lobbyState.gear.find(g=>g.slot===0 && g.owner===null).id')
+              click(page, f'[data-armitem="{item}"]')
+              click(page, '#armEquip')
+              check(page.evaluate(f'lobbyState.gear.find(g=>g.id==={item}).owner===0'),'Equip failed')
+              before=page.evaluate(f'({{gold:progress.gold,lv:lobbyState.gear.find(g=>g.id==={item}).lv,cost:gearCost(lobbyState.gear.find(g=>g.id==={item}))}})')
+              click(page, '#armEnhance')
+              check(page.evaluate(f'lobbyState.gear.find(g=>g.id==={item}).lv')==before['lv']+1,'Enhancement failed')
+              check(page.evaluate('progress.gold')==before['gold']-before['cost'],'Enhancement cost incorrect')
+              shot(page, '13-equipment')
+              return {'item_id':item,'enhanced_to':before['lv']+1}
+
+          def formation(page):
+              menu(page, '편성')
+              old=page.evaluate('lobbyState.deck.slice()')
+              click(page, '[data-slot="0"]')
+              click(page, f'[data-pick="{old[1]}"]')
+              new=page.evaluate('lobbyState.deck.slice()')
+              check(new==[old[1],old[0],*old[2:]] and page.evaluate('validDeck33()'),'Formation swap failed')
+              shot(page, '14-formation')
+              page.reload(timeout=90000)
+              page.wait_for_function('ready && campaignArtReady', timeout=90000)
+              check(page.evaluate('lobbyState.deck.slice()')==new,'Formation did not persist after reload')
+              return {'saved_deck':new}
+
+          def dungeon(page):
+              page.wait_for_function('dungeonArtReady', timeout=90000)
+              menu(page, '던전')
+              check(page.locator('[data-dungeon]').count()==7,'Expected seven dungeons')
+              for i in range(7):
+                  click(page, f'[data-dungeon="{i}"]')
+                  page.locator('#dfight').wait_for(state='visible')
+                  shot(page, f'15-dungeon-{i+1}')
+              click(page, '[data-dungeon="0"]')
+              before=page.evaluate('dungeonData(0).used')
+              click(page, '#dfight')
+              page.locator('#battle').wait_for(state='visible')
+              check(page.evaluate('dungeonData(0).used')==before+1,'Dungeon entry cost incorrect')
+              fast(page)
+              shot(page, '16-dungeon-battle')
+              page.locator('#campaignResult').wait_for(state='visible', timeout=150000)
+              result=page.evaluate('phase')
+              check(result in ('win','lose'),'Missing dungeon result')
+              shot(page, '17-dungeon-'+result)
+              if result=='win':
+                  check(page.evaluate('dungeonData(0).cleared>=1'),'Dungeon clear not saved')
+                  click(page, '#duBack')
+                  page.locator('#dsweep').wait_for(state='visible')
+                  before=page.evaluate('({used:dungeonData(0).used,gold:progress.gold})')
+                  click(page, '#dsweep')
+                  check(page.evaluate('dungeonData(0).used')==before['used']+1 and page.evaluate('progress.gold')>before['gold'],'Dungeon sweep failed')
+                  shot(page, '18-dungeon-sweep')
+              return {'outcome':result,'menus_checked':7,'sweep_checked':result=='win'}
+
+          def mobile(page):
+              page.set_viewport_size({'width':844,'height':390})
+              page.wait_for_timeout(500)
+              shot(page, '19-mobile-lobby')
+              open_campaign(page, '20-mobile')
+              shot(page, '21-mobile-battle')
+              return {'viewport':'844x390 landscape; desktop Chromium emulation'}
+
+          def chapter_rewards(page):
+              click(page, '#campaign')
+              page.locator('#chapterClaim442').wait_for(state='visible')
+              check(page.locator('#chapterClaim442').is_disabled(), 'Uncleared chapter reward is claimable')
+              shot(page, '22-chapter-locked')
+              # Isolated test account: seed chapter clear records, not actual campaign victories.
+              page.evaluate('progress.clearedThrough=80;progress.unlocked=80;save();campaignMap(30)')
+              expected = [[1000,10,1],[1500,10,2],[2000,20,3],[2500,20,4],[3000,30,5],[5000,50,10]]
+              for i,(gems,tickets,stones) in enumerate(expected):
+                  page.evaluate('(i)=>campaignMap(campaignChapters[i].end)',i)
+                  before=page.evaluate('({g:lobbyState.gems,t:ticketCount442(),s:lobbyState.stones})')
+                  check(page.locator('#chapterClaim442').is_enabled(), 'Cleared chapter reward locked')
+                  if i==0: shot(page,'23-chapter-ready')
+                  click(page,'#chapterClaim442')
+                  after=page.evaluate('({g:lobbyState.gems,t:ticketCount442(),s:lobbyState.stones})')
+                  check(after=={'g':before['g']+gems,'t':before['t']+tickets,'s':before['s']+stones}, 'Chapter reward amount incorrect')
+                  check(page.locator('#chapterClaim442').is_disabled(), 'Claim button still enabled')
+                  check(page.evaluate('(i)=>claimChapter442(i)',i)==False, 'Duplicate claim allowed')
+              shot(page,'24-chapter-claimed')
+              page.reload(timeout=90000)
+              page.wait_for_function('ready && campaignArtReady',timeout=90000)
+              check(page.evaluate('campaignChapters.every(c=>chapterRewardState442(c.index)==="claimed")'), 'Chapter receipts not persisted')
+              menu(page,'소환')
+              before=page.evaluate('({g:lobbyState.gems,t:ticketCount442()})')
+              for n,selector in [(10,'#ticketTen442'),(1,'#ticketOne442')]:
+                  click(page,selector)
+                  page.locator('#ticketOne442').wait_for(state='visible',timeout=15000)
+                  check(page.evaluate('results.length')==n,'Incorrect ticket summon count')
+              check(page.evaluate('lobbyState.gems')==before['g'],'Ticket summon consumed gems')
+              check(page.evaluate('ticketCount442()')==before['t']-11,'Ticket deduction incorrect')
+              shot(page,'25-ticket-summon')
+              return {'chapters_claimed':6,'tickets_used':11,'fixture':'All chapter clear records seeded in isolated browser context; no actual 80-stage clear'}
+
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for name, fn in [('campaign',campaign),('manual-and-defeat',manual),('summon-and-growth',summon_growth),('equipment',equipment),('formation-and-save',formation),('dungeons',dungeon),('mobile-layout',mobile),('chapter-rewards',chapter_rewards)]:
+                  ctx=browser.new_context(viewport={'width':1280,'height':720}, locale='ko-KR')
+                  ctx.add_init_script("localStorage.setItem('tk29autoAdvance','off');")
+                  page=ctx.new_page()
+                  page.set_default_timeout(15000)
+                  errors=[]
+                  page.on('pageerror', lambda e: errors.append(str(e)))
+                  page.on('dialog', lambda d: d.accept())
+                  row={'test':name,'status':'FAIL'}
+                  try:
+                      page.goto(URL,timeout=90000)
+                      page.wait_for_function('typeof ready!=="undefined" && ready && campaignArtReady',timeout=90000)
+                      row['details']=fn(page)
+                      check(not errors,'JavaScript errors: '+str(errors))
+                      row['status']='PASS'
+                  except Exception:
+                      row['error']=traceback.format_exc()
+                      try: shot(page,'99-failure-'+name)
+                      except Exception: pass
+                  finally:
+                      row['javascript_errors']=errors
+                      results.append(row)
+                      print(name,row['status'],flush=True)
+                      if 'error' in row: print(row['error'],flush=True)
+                      (OUT/'report.json').write_text(json.dumps({'commit':os.getenv('GITHUB_SHA','local'),'tests':results},ensure_ascii=False,indent=2),encoding='utf-8')
+                      (OUT/'report.txt').write_text('\n'.join(r['test']+': '+r['status']+'\n'+json.dumps(r.get('details',r.get('error','')),ensure_ascii=False) for r in results),encoding='utf-8')
+                      ctx.close()
+              browser.close()
+          if any(r['status']!='PASS' for r in results):
+              raise SystemExit(1)
+          PY
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-test-results
+          path: test-results/
+          retention-days: 7
